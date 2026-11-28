@@ -46,6 +46,9 @@
     <a href="#/customers" data-nav="customers">
       <svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7s7 3 7 7M16 4a4 4 0 0 1 0 8M22 21c0-3-2-6-5-7"/></svg>Customers
     </a>
+    <a href="#/money" data-nav="money" class="admin-only">
+      <svg viewBox="0 0 24 24"><path d="M3 17l5-5 4 4 8-9M15 7h5v5"/></svg>Money
+    </a>
     <a href="#/more" data-nav="more">
       <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="19" cy="12" r="1.5"/></svg>More
     </a>
@@ -53,7 +56,12 @@
 
   <div id="toast" class="toast"></div>
 
+  <script src="calc.js"></script>
+  <script src="store.js"></script>
+  <script src="firebase-config.js"></script>
+  <script src="store-firebase.js"></script>
   <script src="sample.js"></script>
+  <script src="money.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

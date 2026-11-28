@@ -1,6 +1,6 @@
 // Network-first so updates show up immediately; cache is the offline fallback.
-const CACHE = 'billbook-v3';
-const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'sample.js', 'manifest.json', 'icon.svg',
+const CACHE = 'billbook-v4';
+const FILES = ['./', 'index.html', 'styles.css', 'app.js', 'sample.js', 'calc.js', 'store.js', 'money.js', 'firebase-config.js', 'store-firebase.js', 'manifest.json', 'icon.svg',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png'];
 
 self.addEventListener('install', e => {

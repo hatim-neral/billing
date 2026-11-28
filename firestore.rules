@@ -1,0 +1,70 @@
+rules_version = '2';
+
+// BillBook security rules. Paste into Firebase console -> Firestore Database -> Rules -> Publish.
+// These are what keep employees away from purchases, expenses, salaries and profit:
+// the server refuses the read, so the data never reaches their phone.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function userPath() { return /databases/$(database)/documents/users/$(request.auth.uid); }
+    function active() { return signedIn() && exists(userPath()) && get(userPath()).data.active == true; }
+    function isAdmin() { return active() && get(userPath()).data.role == 'admin'; }
+    function isEmployee() { return active() && get(userPath()).data.role == 'employee'; }
+    function shopExists() { return exists(/databases/$(database)/documents/meta/shop); }
+    function changedOnly(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin());
+      // the owner adds employees; the very first account may become admin, but only until the shop exists
+      allow create: if (isAdmin() && request.resource.data.role == 'employee')
+                    || (signedIn() && request.auth.uid == uid && !shopExists() && request.resource.data.role == 'admin');
+      allow update: if isAdmin() && uid != request.auth.uid && changedOnly(['active', 'name']);
+      allow delete: if false;
+    }
+
+    match /meta/shop {
+      allow read: if active();
+      allow create, update: if isAdmin();
+    }
+    match /meta/counters {
+      allow read: if active();
+      allow create: if isAdmin();
+      allow update: if isAdmin()
+                    || (isEmployee() && changedOnly(['nextBillNo']) && request.resource.data.nextBillNo == resource.data.nextBillNo + 1);
+    }
+
+    // ---- sales data: employees can read and add
+    match /customers/{id} {
+      allow read, create, update: if active();
+      allow delete: if isAdmin();
+    }
+    match /bills/{id} {
+      allow read: if active();
+      allow create: if active() && request.resource.data.createdBy == request.auth.uid;
+      // employees edit their own bills; on anyone's bill they may only add a payment
+      allow update: if isAdmin()
+                    || (isEmployee() && (resource.data.createdBy == request.auth.uid || changedOnly(['payments'])));
+      allow delete: if isAdmin();
+    }
+    match /products/{id} {
+      allow read: if active();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin() || (isEmployee() && changedOnly(['qty']));   // stock goes down when they sell
+    }
+
+    // ---- admin only: never readable by an employee
+    match /purchases/{id} { allow read, write: if isAdmin(); }
+    match /expenses/{id}  { allow read, write: if isAdmin(); }
+    match /staff/{id}     { allow read, write: if isAdmin(); }
+
+    // ---- photos (stored in Firestore on the free plan); receipts are admin-only
+    match /photos/{id} {
+      allow read: if active() && (resource.data.scope == 'sales' || isAdmin());
+      allow create: if active() && (request.resource.data.scope == 'sales' || isAdmin());
+      allow update, delete: if active() && (resource.data.scope == 'sales' || isAdmin());
+    }
+
+    match /{other=**} { allow read, write: if false; }
+  }
+}

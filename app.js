@@ -1,25 +1,12 @@
 'use strict';
 
 // ---------- storage ----------
-const KEY = 'billbook-v1';
-const DEFAULT_CATEGORIES = ['Watches', 'Sunglasses', 'Frames', 'T-Shirts', 'Shirts', 'Tracks', 'Jeans'];
+// Data lives in `db` in memory; Store (store.js / store-firebase.js) loads it and saves changes.
 const MODES = ['Cash', 'UPI', 'Card', 'Other'];
 
-let db = load();
-
-function load() {
-  try {
-    const d = JSON.parse(localStorage.getItem(KEY));
-    if (d && Array.isArray(d.bills) && Array.isArray(d.customers)) return d;
-  } catch (e) { /* fall through to fresh db */ }
-  return {
-    customers: [],
-    bills: [],
-    categories: [...DEFAULT_CATEGORIES],
-    settings: { shopName: 'My Shop', phone: '', address: '', nextBillNo: 1 },
-  };
-}
-function save() { localStorage.setItem(KEY, JSON.stringify(db)); }
+let db = emptyDb();
+function save() { Store.sync(db); }
+const isAdmin = () => Store.session?.role === 'admin';
 
 // ---------- helpers ----------
 const $ = (s, el = document) => el.querySelector(s);
@@ -42,10 +29,25 @@ const fmtDate = iso => new Date(iso + 'T00:00').toLocaleDateString('en-IN', { da
 const cust = id => db.customers.find(c => c.id === id);
 const findBill = id => db.bills.find(b => b.id === id);
 const billSubtotal = b => sum(b.items, i => i.qty * i.price);
-const billTotal = b => Math.max(0, billSubtotal(b) - (b.discount || 0));
+const billTaxable = b => Math.max(0, billSubtotal(b) - (b.discount || 0));
+const billTax = b => b.gst && b.gst.rate > 0 && b.gst.mode !== 'none' ? round2(billTaxable(b) * b.gst.rate / 100) : 0;
+const billTotal = b => round2(billTaxable(b) + billTax(b));
+const productOf = id => db.products.find(p => p.id === id);
+// Move stock for a bill's linked items: sign +1 = sold (deduct), -1 = give back.
+function adjustStock(items, sign) {
+  (items || []).forEach(i => { const p = i.productId && productOf(i.productId); if (p) p.qty = round2(p.qty - sign * i.qty); });
+}
+const isBiz = c => c?.type === 'business';
+const canEditBill = b => isAdmin() || b.createdBy === Store.session?.uid;
 const billPaid = b => sum(b.payments, p => p.amount);
 const billDue = b => Math.max(0, round2(billTotal(b) - billPaid(b)));
 const isPending = b => billDue(b) > 0;
+function dueDate(b) {
+  const d = new Date(b.date + 'T00:00');
+  d.setDate(d.getDate() + (cust(b.customerId)?.creditDays || 0));
+  return localISO(d);
+}
+const isOverdue = b => isPending(b) && cust(b.customerId)?.creditDays > 0 && dueDate(b) < today();
 const byNewest = (a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt || b.no - a.no;
 
 function toast(msg) {
@@ -120,7 +122,7 @@ function billRow(b, showCustomer = true) {
       <small>#${b.no} · ${fmtDate(b.date)}${showCustomer ? ' · ' + esc(items) : ''}</small>
     </div></div>
     <div class="amt">${money(billTotal(b))}<br>
-      ${due > 0 ? `<span class="badge pending">Due ${money(due)}</span>` : '<span class="badge paid">Paid</span>'}
+      ${due > 0 ? `<span class="badge ${isOverdue(b) ? 'overdue' : 'pending'}">${isOverdue(b) ? 'Overdue ' : 'Due '}${money(due)}</span>` : '<span class="badge paid">Paid</span>'}
     </div>
   </a>`;
 }
@@ -152,25 +154,27 @@ function imgStore(mode, fn) {
     tx.onerror = () => reject(tx.error);
   }));
 }
-const putImage = (id, blob) => imgStore('readwrite', s => s.put(blob, id));
-const getImage = id => imgStore('readonly', s => s.get(id));
-const deleteImages = ids => ids.length && imgStore('readwrite', s => ids.forEach(id => s.delete(id)));
-const clearImages = () => imgStore('readwrite', s => s.clear());
-const allImages = () => imgStore('readonly', s => {
+// One place for photo storage: local = IndexedDB, live = Firestore (so Firebase Storage can replace it later).
+// `scope: 'admin'` photos (receipts) are never readable by employees.
+const putImage = (id, blob, scope = 'sales') => Store.cloud ? Store.putPhoto(id, blob, scope) : imgStore('readwrite', s => s.put(blob, id));
+const getImage = id => Store.cloud ? Store.getPhoto(id) : imgStore('readonly', s => s.get(id));
+const deleteImages = ids => ids.length && (Store.cloud ? Store.deletePhotos(ids) : imgStore('readwrite', s => ids.forEach(id => s.delete(id))));
+const clearImages = () => Store.cloud ? Promise.resolve() : imgStore('readwrite', s => s.clear());
+const allImages = () => Store.cloud ? Promise.resolve([]) : imgStore('readonly', s => {
   const keys = s.getAllKeys(), vals = s.getAll();
   return () => keys.result.map((k, i) => [k, vals.result[i]]);
 });
 const billImageIds = b => b.items.map(i => i.img).filter(Boolean);
 
 // Shrink camera photos (often 3-5MB) to ~800px JPEGs before storing.
-async function compressImage(file, max = 800) {
+async function compressImage(file, max = Store.cloud ? 640 : 800) {
   const bmp = await createImageBitmap(file);
   const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(bmp.width * scale);
   canvas.height = Math.round(bmp.height * scale);
   canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
-  return new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.75));
+  return new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', Store.cloud ? 0.6 : 0.75));
 }
 
 const imgUrls = {};
@@ -294,6 +298,8 @@ function homeView(animate = false) {
       <button class="btn primary small" data-act="install">Install</button>
     </div>` : ''}
 
+    ${isAdmin() ? profitTeaser() : ''}
+
     <h2>Revenue</h2>
     <div class="chips">${periods.map(([k, l]) =>
       `<button class="chip ${k === homePeriod ? 'active' : ''}" data-act="period" data-p="${k}">${l}</button>`).join('')}</div>
@@ -338,60 +344,117 @@ let installPrompt = null;
 window.addEventListener('beforeinstallprompt', e => {
   e.preventDefault();
   installPrompt = e;
-  if (!needsWelcome() && ['', '#', '#/'].includes(location.hash)) homeView();
+  if (Store.session && ['', '#', '#/'].includes(location.hash)) homeView();
 });
 
-const needsWelcome = () => !db.settings.onboarded && !db.bills.length;
+let authInfo = { hasUsers: false };
 
-function welcomeView() {
+function authView(info = authInfo) {
+  authInfo = info;
   document.body.classList.add('welcome-mode');
-  app.innerHTML = `
+  $('#shopName').textContent = 'BillBook';
+  const demoUsers = !Store.cloud && info.hasUsers;
+  app.innerHTML = info.hasUsers ? `
+    <div class="welcome">
+      <img src="icon.svg" class="welcome-logo" alt="">
+      <h1>Sign in</h1>
+      <p class="lead">Use the email and password your shop owner gave you.</p>
+      <form id="loginForm" class="setup" autocomplete="on">
+        <input name="email" type="email" placeholder="Email" autocomplete="username" required>
+        <input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+        <button class="btn primary block">Sign in</button>
+      </form>
+      ${demoUsers ? `<div class="demo-login">
+        <small>Demo shop on this phone, password <b>demo123</b></small>
+        <div class="actions">
+          <button class="btn" data-demo="owner@demo.com">Open as Owner (admin)</button>
+          <button class="btn" data-demo="rahul@demo.com">Open as Employee</button>
+        </div></div>` : ''}
+      ${Store.cloud ? '<button class="btn block" data-act="show-setup" style="margin-top:14px">First time? Set up your shop</button>' : ''}
+      <p class="fine">${Store.cloud ? 'Live: your data syncs across all phones' : 'Local mode: data stays on this phone'}</p>
+    </div>` : `
     <div class="welcome">
       <img src="icon.svg" class="welcome-logo" alt="">
       <h1>BillBook</h1>
-      <p class="lead">Billing, customer history and revenue for your shop, right on your phone.</p>
+      <p class="lead">Billing, stock, expenses and profit for your shop. Owner sees everything. Employees only see sales.</p>
       <ul class="features">
-        <li><b>Bill in seconds</b><span>Type the item and price. Categories and dates fill in by themselves.</span></li>
-        <li><b>Know who owes you</b><span>Every pending bill and customer balance in one place, with WhatsApp reminders.</span></li>
-        <li><b>See your revenue</b><span>This week, this month, the last 12 months, by category.</span></li>
+        <li><b>Sales for everyone</b><span>Employees bill from their own phones and never see purchases, expenses or profit.</span></li>
+        <li><b>B2B ready</b><span>GST invoices, GSTIN and credit terms for business customers.</span></li>
+        <li><b>Are we in profit?</b><span>Monthly report with stock cost, expenses and salaries.</span></li>
       </ul>
-      <button class="btn primary block" data-act="demo">Try with demo data</button>
       <form id="setupForm" class="setup">
-        <input name="shop" placeholder="Your shop name" required>
-        <button class="btn block">Set up my shop</button>
+        <input name="shop" placeholder="Shop name" required>
+        <input name="name" placeholder="Your name (owner)" required>
+        <input name="email" type="email" placeholder="Your email" autocomplete="username" required>
+        <input name="password" type="password" placeholder="Choose a password (6+ characters)" minlength="6" autocomplete="new-password" required>
+        <button class="btn primary block">Create my shop</button>
       </form>
-      <p class="fine">Works offline · Your data stays on this phone</p>
+      ${Store.cloud ? '' : `<button class="btn block" data-act="demo">Try with demo data (owner and employees)</button>`}
+      <p class="fine">${Store.cloud ? 'Live: your data syncs across all phones' : 'Local mode: data stays on this phone'}${info.hasOldData ? ' · your existing bills will be kept' : ''}</p>
     </div>`;
 
-  $('#setupForm').onsubmit = e => {
+  const fail = err => toast(err.message || 'Something went wrong');
+  const login = (email, password) => Store.signIn(email, password).then(enterApp).catch(fail);
+  const lf = $('#loginForm');
+  if (lf) lf.onsubmit = e => { e.preventDefault(); login(lf.email.value, lf.password.value); };
+  const sf = $('#setupForm');
+  if (sf) sf.onsubmit = e => {
     e.preventDefault();
-    db.settings.shopName = e.target.shop.value.trim() || 'My Shop';
-    db.settings.onboarded = true;
-    save();
-    renderShopName();
-    location.hash = '#/';
-    route();
+    Store.setupShop({ shopName: sf.shop.value.trim(), name: sf.name.value.trim(), email: sf.email.value, password: sf.password.value })
+      .then(enterApp).catch(fail);
   };
-  app.onclick = e => {
-    if (!e.target.closest('[data-act=demo]')) return;
-    loadSampleData();
-    if (db.settings.shopName === 'My Shop') db.settings.shopName = 'Demo Fashion Store';
-    db.settings.onboarded = true;
-    save();
-    renderShopName();
-    location.hash = '#/';
-    route();
+  app.onclick = async e => {
+    if (e.target.closest('[data-act=show-setup]')) return authView({ ...info, hasUsers: false });
+    const demo = e.target.closest('[data-demo]');
+    if (demo) return login(demo.dataset.demo, 'demo123');
+    if (e.target.closest('[data-act=demo]')) {
+      const full = emptyDb();
+      Object.assign(full, makeSampleData(1));
+      full.settings.nextBillNo = full.bills.length + 1;
+      await Store.setupShop({ shopName: 'Demo Fashion Store', name: 'Owner', email: 'owner@demo.com', password: 'demo123', db: full });
+      await Store.seedDemoUsers('Demo Fashion Store');
+      enterApp();
+    }
   };
 }
 
+// A user has signed in (or the page loaded with a live session): load their view of the data.
+// Another phone changed something: refresh the screen, unless someone is typing in a form.
+function watchRemote() {
+  Store.attach?.(db, () => {
+    const a = document.activeElement;
+    if (/^#\/(new|edit)/.test(location.hash) || (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName))) return;
+    renderShopName();
+    route(true);
+  });
+  Store.onError = err => toast(err.code === 'permission-denied' ? 'Not allowed for your login' : 'Could not save: ' + (err.message || 'try again'));
+}
+
+function enterApp() {
+  document.body.classList.remove('welcome-mode');
+  db = Store.loadDb();
+  watchRemote();
+  document.body.classList.toggle('is-admin', isAdmin());
+  renderShopName();
+  location.hash = '#/';
+  route();
+}
+
+async function signOutNow() {
+  await Store.signOut();
+  db = emptyDb();
+  document.body.classList.remove('is-admin');
+  authView({ hasUsers: true });
+}
+
 function loadSampleData() {
-  const { customers, bills } = makeSampleData(db.settings.nextBillNo);
-  db.customers.push(...customers);
-  db.bills.push(...bills);
-  db.settings.nextBillNo += bills.length;
+  const first = Math.max(db.settings.nextBillNo, ...db.bills.map(b => (b.no || 0) + 1));
+  const s = makeSampleData(first);
+  for (const k of ['customers', 'bills', 'products', 'purchases', 'expenses', 'staff']) db[k].push(...s[k]);
+  db.settings.nextBillNo = first + s.bills.length;
   save();
   renderShopName();
-  return { customers, bills };
+  return s;
 }
 
 function groupedBillList(bills) {
@@ -455,13 +518,14 @@ function guessCategory(text) {
 }
 
 function itemRow(item = {}) {
-  return `<tr class="item" data-qty="${item.qty || 1}" data-img="${item.img || ''}">
+  return `<tr class="item" data-pid="${item.productId || ''}" data-img="${item.img || ''}">
     <td class="photo">
       <button type="button" class="photo-btn" data-act="photo" aria-label="Product photo">${item.img ? `<img data-img="${item.img}" alt="">` : CAMERA_ICON}</button>
       <input type="file" accept="image/*" capture="environment" data-src="camera" hidden>
       <input type="file" accept="image/*" data-src="gallery" hidden>
     </td>
     <td><input name="iname" list="itemNames" placeholder="Item name" enterkeyhint="next" value="${esc(item.name || item.category)}"><small class="cat"></small></td>
+    <td><input name="qty" class="qty" type="number" min="0" step="any" inputmode="decimal" value="${item.qty > 1 ? item.qty : ''}" placeholder="1"></td>
     <td><input name="price" type="number" min="0" step="any" inputmode="decimal" enterkeyhint="next" placeholder="0" value="${item.price ?? ''}"></td>
     <td><button type="button" class="icon-btn" data-act="del-item" aria-label="Remove item">✕</button></td>
   </tr>`;
@@ -478,10 +542,14 @@ function billFormView(editId, presetCustomerId) {
     const k = (i.name || '').toLowerCase();
     if (k && !known.has(k)) known.set(k, { name: i.name, price: i.price });
   }));
+  const prodByName = name => db.products.find(p => p.name.toLowerCase() === name.trim().toLowerCase());
   const fillKnownPrice = r => {
-    const k = known.get($('[name=iname]', r).value.trim().toLowerCase());
+    const name = $('[name=iname]', r).value.trim().toLowerCase();
     const price = $('[name=price]', r);
-    if (k && !price.value) price.value = k.price;
+    const p = prodByName(name);
+    r.dataset.pid = p ? p.id : '';
+    if (p && !price.value) price.value = p.sellPrice;
+    else if (!p && !price.value && known.get(name)) price.value = known.get(name).price;
   };
 
   app.innerHTML = `
@@ -492,16 +560,33 @@ function billFormView(editId, presetCustomerId) {
         <input type="hidden" name="customerId" value="${c?.id || ''}">
         <div class="field"><label>Name</label><input name="cname" required value="${esc(c?.name)}"></div>
         <div class="field"><label>Phone</label><input name="cphone" type="tel" inputmode="tel" value="${esc(c?.phone)}"></div>
+        <div class="field"><label>Customer type</label>
+          <div class="seg"><label><input type="radio" name="ctype" value="retail" ${isBiz(c) ? '' : 'checked'}>Retail</label>
+          <label><input type="radio" name="ctype" value="business" ${isBiz(c) ? 'checked' : ''}>Business (B2B)</label></div></div>
+        <div id="bizFields" ${isBiz(c) ? '' : 'hidden'}>
+          <div class="field"><label>GSTIN</label><input name="gstin" autocapitalize="characters" value="${esc(c?.gstin)}"></div>
+          <div class="grid2">
+            <div class="field"><label>State code</label><input name="cstate" inputmode="numeric" maxlength="2" value="${esc(c?.state)}"></div>
+            <div class="field"><label>Credit days</label><input name="credit" type="number" min="0" inputmode="numeric" value="${c?.creditDays ?? ''}"></div>
+          </div>
+        </div>
         <div class="picked" id="picked">${c ? '✓ Existing customer' : ''}</div>
         <div class="suggest" id="suggest"></div>
       </div>
 
       <div class="card">
         <table class="bill-table">
-          <thead><tr><th>Photo</th><th>Item</th><th>Price (₹)</th><th></th></tr></thead>
+          <thead><tr><th>Photo</th><th>Item</th><th>Qty</th><th>Price (₹)</th><th></th></tr></thead>
           <tbody id="items">${(bill?.items || []).map(itemRow).join('')}</tbody>
         </table>
         <button type="button" class="btn" data-act="add-item">+ Add row</button>
+      </div>
+
+      <div class="card" id="gstBox" ${isBiz(c) || bill?.gst ? '' : 'hidden'}>
+        <h2>GST invoice</h2>
+        <div class="field"><label>GST rate on this invoice</label>
+          <select name="gstRate">${[0, 5, 12, 18, 28].map(r => `<option value="${r}" ${(bill?.gst ? bill.gst.rate : 18) === r ? 'selected' : ''}>${r === 0 ? 'No GST' : r + '%'}</option>`).join('')}</select></div>
+        <small class="muted" id="gstMode"></small>
       </div>
 
       <div class="card">
@@ -517,7 +602,7 @@ function billFormView(editId, presetCustomerId) {
       </div>
 
       <button class="btn primary block">${bill ? 'Save Changes' : 'Save Bill'}</button>
-      <datalist id="itemNames">${[...known.values()].slice(0, 300).map(k => `<option value="${esc(k.name)}">`).join('')}</datalist>
+      <datalist id="itemNames">${[...db.products.map(p => p.name), ...[...known.values()].map(k => k.name)].filter((n, i, a) => a.indexOf(n) === i).slice(0, 400).map(n => `<option value="${esc(n)}">`).join('')}</datalist>
     </form>`;
 
   const form = $('#billForm');
@@ -528,9 +613,18 @@ function billFormView(editId, presetCustomerId) {
     if (img && !(bill && billImageIds(bill).includes(img))) deleteImages([img]);
   };
   const isBlank = r => !$('[name=iname]', r).value.trim() && !$('[name=price]', r).value && !r.dataset.img;
+  const bizNow = () => form.ctype.value === 'business';
+  const gstNow = () => {
+    if (!bizNow()) return undefined;
+    const rate = +form.gstRate.value || 0;
+    const same = !(form.cstate.value.trim() && db.settings.state) || form.cstate.value.trim() === db.settings.state;
+    return { rate, mode: rate ? (same ? 'cgst-sgst' : 'igst') : 'none' };
+  };
   const readItems = () => rows().filter(r => !isBlank(r)).map(r => {
     const name = $('[name=iname]', r).value.trim();
-    const item = { category: guessCategory(name), name, qty: +r.dataset.qty || 1, price: parseFloat($('[name=price]', r).value) || 0 };
+    const p = prodByName(name);
+    const item = { category: p ? p.category : guessCategory(name), name, qty: parseFloat($('[name=qty]', r).value) || 1, price: parseFloat($('[name=price]', r).value) || 0 };
+    if (p) item.productId = p.id;
     if (r.dataset.img) item.img = r.dataset.img;
     return item;
   });
@@ -551,20 +645,27 @@ function billFormView(editId, presetCustomerId) {
     if (!isBlank(rows().pop())) items.insertAdjacentHTML('beforeend', itemRow());
     rows().forEach(r => {
       const name = $('[name=iname]', r).value.trim();
-      const qty = +r.dataset.qty || 1;
-      $('.cat', r).textContent = name ? guessCategory(name) + (qty > 1 ? ` · ×${qty}` : '') : '';
+      const qty = parseFloat($('[name=qty]', r).value) || 1;
+      const p = prodByName(name);
+      const cat = $('.cat', r);
+      cat.classList.toggle('low', !!p && qty > p.qty);
+      cat.textContent = !name ? '' : p ? `${p.category} · ${p.qty > 0 ? p.qty + ' in stock' : 'out of stock'}` : guessCategory(name);
     });
   };
 
   const updateTotals = () => {
     const subtotal = sum(readItems(), i => i.qty * i.price);
     const discount = parseFloat(form.discount.value) || 0;
-    const total = Math.max(0, subtotal - discount);
+    const draft = { items: [{ qty: 1, price: subtotal }], discount, gst: gstNow() };
+    const tax = billTax(draft), total = billTotal(draft);
+    $('#gstBox').hidden = !bizNow() && !bill?.gst;
+    $('#gstMode').textContent = draft.gst?.rate ? (draft.gst.mode === 'igst' ? 'Other state: IGST' : 'Same state: CGST + SGST') : '';
     if (fullPaid) form.paid.value = round2(total);
     const paid = bill ? billPaid(bill) : Math.min(parseFloat(form.paid.value) || 0, total);
     $('#totals').innerHTML = `
       ${discount ? `<div class="t-row"><span>Subtotal</span><span>${money(subtotal)}</span></div>
         <div class="t-row"><span>Discount</span><span>− ${money(discount)}</span></div>` : ''}
+      ${tax ? `<div class="t-row"><span>GST ${draft.gst.rate}%</span><span>${money(tax)}</span></div>` : ''}
       <div class="t-row grand"><span>Total</span><span>${money(total)}</span></div>
       <div class="t-row"><span>Paid</span><span>${money(paid)}</span></div>
       ${total - paid > 0 ? `<div class="t-row due"><span>Pending</span><span>${money(total - paid)}</span></div>` : ''}`;
@@ -595,6 +696,7 @@ function billFormView(editId, presetCustomerId) {
     if (e.key !== 'Enter') return;
     e.preventDefault();
     const r = e.target.closest('.item');
+    if (e.target.name === 'qty') { $('[name=price]', r).focus(); $('[name=price]', r).select(); return; }
     if (e.target.name === 'iname') {
       fillKnownPrice(r);
       updateTotals();
@@ -625,6 +727,7 @@ function billFormView(editId, presetCustomerId) {
   form.oninput = e => {
     if (e.target.name === 'cname' || e.target.name === 'cphone') return;
     if (e.target.name === 'paid' && fullPaid) setFullPaid(false);
+    if (e.target.name === 'ctype') $('#bizFields').hidden = !bizNow();
     // picking a suggestion from the list fills in the last price
     if (e.target.name === 'iname' && (!e.inputType || e.inputType === 'insertReplacementText')) fillKnownPrice(e.target.closest('.item'));
     if (items.contains(e.target)) refreshRows();
@@ -665,6 +768,11 @@ function billFormView(editId, presetCustomerId) {
       form.cname.value = cu.name;
       form.cphone.value = cu.phone;
       form.customerId.value = cu.id;
+      form.ctype.value = cu.type || 'retail';
+      form.gstin.value = cu.gstin || '';
+      form.cstate.value = cu.state || '';
+      form.credit.value = cu.creditDays ?? '';
+      $('#bizFields').hidden = !isBiz(cu);
       $('#picked').textContent = '✓ Existing customer';
       $('#suggest').innerHTML = '';
       $('[name=iname]', items).focus();
@@ -673,7 +781,7 @@ function billFormView(editId, presetCustomerId) {
     updateTotals();
   };
 
-  form.onsubmit = e => {
+  form.onsubmit = async e => {
     e.preventDefault();
     const list = readItems();
     const noPrice = list.find(i => !i.price);
@@ -681,7 +789,11 @@ function billFormView(editId, presetCustomerId) {
     if (!list.length) return toast('Add at least one item');
     const name = form.cname.value.trim();
     if (!name) return toast('Enter customer name');
+    const biz = bizNow();
+    if (biz && form.gstin.value.trim() && !/^[0-9A-Z]{15}$/i.test(form.gstin.value.trim())) return toast('GSTIN should be 15 letters and digits');
 
+    const bizFields = biz ? { type: 'business', gstin: form.gstin.value.trim().toUpperCase(), state: form.cstate.value.trim(),
+      creditDays: parseInt(form.credit.value, 10) || 0 } : { type: 'retail' };
     let customerId = form.customerId.value;
     if (!customerId) {
       const phone = normPhone(form.cphone.value);
@@ -689,9 +801,11 @@ function billFormView(editId, presetCustomerId) {
       if (existing) customerId = existing.id;
       else {
         customerId = uid();
-        db.customers.push({ id: customerId, name, phone: form.cphone.value.trim(), createdAt: Date.now() });
+        db.customers.push({ id: customerId, name, phone: form.cphone.value.trim(), createdAt: Date.now(), ...bizFields });
       }
     }
+    const cu = cust(customerId);
+    if (cu && (biz || cu.type === 'business')) Object.assign(cu, bizFields);
 
     const data = {
       customerId,
@@ -699,18 +813,26 @@ function billFormView(editId, presetCustomerId) {
       items: list,
       discount: parseFloat(form.discount.value) || 0,
       note: form.note.value.trim(),
+      docType: biz ? 'invoice' : 'bill',
     };
+    const gst = gstNow();
+    if (gst) data.gst = gst;
     let id;
     if (bill) {
       const kept = billImageIds(data);
       deleteImages(billImageIds(bill).filter(img => !kept.includes(img)));
+      adjustStock(bill.items, -1);
+      if (!gst) delete bill.gst;
       Object.assign(bill, data);
+      adjustStock(list, 1);
       id = bill.id;
     } else {
-      const nb = { id: uid(), no: db.settings.nextBillNo++, createdAt: Date.now(), payments: [], ...data };
+      const no = await Store.nextBillNo(db);
+      const nb = { id: uid(), no, createdAt: Date.now(), createdBy: Store.session.uid, createdByName: Store.session.name, payments: [], ...data };
       const paid = fullPaid ? billTotal(nb) : Math.min(parseFloat(form.paid.value) || 0, billTotal(nb));
       if (paid > 0) nb.payments.push({ id: uid(), amount: round2(paid), date: nb.date, mode: form.mode.value });
       db.bills.push(nb);
+      adjustStock(list, 1);
       id = nb.id;
     }
     save();
@@ -737,8 +859,8 @@ function billView(id) {
         <small>${esc(s.address)}${s.address && s.phone ? '<br>' : ''}${esc(s.phone)}</small>
       </div>
       <div class="r-meta">
-        <div>Bill <b>#${b.no}</b><br>${fmtDate(b.date)}</div>
-        <div><a href="#/customer/${c.id}"><b>${esc(c.name)}</b></a><br>${esc(c.phone)}</div>
+        <div>${b.docType === 'invoice' ? 'Tax Invoice' : 'Bill'} <b>#${b.no}</b><br>${fmtDate(b.date)}${s.gstin && b.docType === 'invoice' ? `<br>GSTIN ${esc(s.gstin)}` : ''}</div>
+        <div><a href="#/customer/${c.id}"><b>${esc(c.name)}</b></a><br>${esc(c.phone)}${c.gstin ? `<br>GSTIN ${esc(c.gstin)}` : ''}</div>
       </div>
       <table>
         <tr><th>Item</th><th class="n">Price</th></tr>
@@ -748,13 +870,18 @@ function billView(id) {
         </tr>`).join('')}
       </table>
       <div class="totals" style="margin-top:10px">
-        ${b.discount ? `<div class="t-row"><span>Subtotal</span><span>${money(billSubtotal(b))}</span></div>
-          <div class="t-row"><span>Discount</span><span>− ${money(b.discount)}</span></div>` : ''}
+        ${b.discount || billTax(b) ? `<div class="t-row"><span>Subtotal</span><span>${money(billSubtotal(b))}</span></div>` : ''}
+        ${b.discount ? `<div class="t-row"><span>Discount</span><span>− ${money(b.discount)}</span></div>` : ''}
+        ${billTax(b) ? (b.gst.mode === 'igst'
+          ? `<div class="t-row"><span>IGST ${b.gst.rate}%</span><span>${money(billTax(b))}</span></div>`
+          : `<div class="t-row"><span>CGST ${b.gst.rate / 2}%</span><span>${money(billTax(b) / 2)}</span></div>
+             <div class="t-row"><span>SGST ${b.gst.rate / 2}%</span><span>${money(billTax(b) / 2)}</span></div>`) : ''}
         <div class="t-row grand"><span>Total</span><span>${money(total)}</span></div>
         <div class="t-row"><span>Paid</span><span>${money(paid)}</span></div>
         ${due > 0 ? `<div class="t-row due"><span>Pending</span><span>${money(due)}</span></div>` : ''}
       </div>
       ${b.note ? `<p class="muted">Note: ${esc(b.note)}</p>` : ''}
+      ${isBiz(c) && c.creditDays && due > 0 ? `<p class="muted">Payment due by ${fmtDate(dueDate(b))}</p>` : ''}
       ${due > 0 && s.upiId ? `<div class="upi">
         <div class="qr" id="qr"></div>
         <div><b>Scan to pay ${money(due)}</b><small>Any UPI app · ${esc(s.upiId)}</small></div>
@@ -777,16 +904,17 @@ function billView(id) {
     ${b.payments.length ? `<h2 class="no-print">Payments</h2>
     <div class="list no-print">${b.payments.map(p => `<div class="row">
       <div><strong>${money(p.amount)}</strong><small>${fmtDate(p.date)} · ${esc(p.mode)}</small></div>
-      <button class="icon-btn" data-act="del-payment" data-id="${p.id}" aria-label="Delete payment">✕</button>
+      ${isAdmin() ? `<button class="icon-btn" data-act="del-payment" data-id="${p.id}" aria-label="Delete payment">✕</button>` : ''}
     </div>`).join('')}</div>` : ''}
 
     <button class="btn primary block no-print share-btn" data-act="share">Share bill</button>
     <div class="actions no-print">
       <button class="btn" data-act="whatsapp">WhatsApp</button>
       <button class="btn" data-act="print">Print</button>
-      <a class="btn" href="#/edit/${b.id}">Edit</a>
+      ${canEditBill(b) ? `<a class="btn" href="#/edit/${b.id}">Edit</a>` : ''}
     </div>
-    <button class="btn danger block no-print" data-act="del-bill">Delete Bill</button>`;
+    ${isAdmin() ? `<p class="muted no-print" style="text-align:center">Made by ${esc(b.createdByName || 'Owner')}</p>
+    <button class="btn danger block no-print" data-act="del-bill">Delete Bill</button>` : ''}`;
 
   if ($('#qr')) {
     loadScript(QR_LIB).then(() => {
@@ -822,6 +950,7 @@ function billView(id) {
       save();
       billView(id);
     } else if (act === 'del-bill' && confirm(`Delete bill #${b.no}? This cannot be undone.`)) {
+      adjustStock(b.items, -1);
       db.bills = db.bills.filter(x => x.id !== b.id);
       deleteImages(billImageIds(b));
       save();
@@ -890,9 +1019,12 @@ function customerStats(c) {
   };
 }
 
+let customerFilter = 'all';
 function customersView() {
   app.innerHTML = `
     <h1>Customers</h1>
+    <div class="chips">${[['all', 'All'], ['retail', 'Retail'], ['business', 'Business (B2B)']].map(([k, l]) =>
+      `<button class="chip ${k === customerFilter ? 'active' : ''}" data-f="${k}">${l}</button>`).join('')}</div>
     <input class="search" id="q" type="search" placeholder="Search by name or phone…">
     <div class="summary" id="summary"></div>
     <div id="list"></div>`;
@@ -900,13 +1032,13 @@ function customersView() {
   const draw = () => {
     const term = q.value.trim().toLowerCase();
     const digits = normPhone(term);
-    let list = db.customers.map(c => ({ c, s: customerStats(c) }));
+    let list = db.customers.filter(c => customerFilter === 'all' || (c.type || 'retail') === customerFilter).map(c => ({ c, s: customerStats(c) }));
     if (term) list = list.filter(({ c }) => c.name.toLowerCase().includes(term) || (digits && normPhone(c.phone).includes(digits)));
     list.sort((a, b) => b.s.last.localeCompare(a.s.last));
     $('#summary').innerHTML = `<span>${list.length} customers</span><span>Pending <b>${money(sum(list, x => x.s.due))}</b></span>`;
     $('#list').innerHTML = list.length ? `<div class="list">${list.map(({ c, s }) => `
       <a class="row" href="#/customer/${c.id}">
-        <div class="who">${avatar(c.name)}<div><strong>${esc(c.name)}</strong><small>${esc(c.phone || 'No phone')} · ${s.bills.length} bill${s.bills.length === 1 ? '' : 's'}</small></div></div>
+        <div class="who">${avatar(c.name)}<div><strong>${esc(c.name)}</strong><small>${isBiz(c) ? 'B2B · ' : ''}${esc(c.phone || 'No phone')} · ${s.bills.length} bill${s.bills.length === 1 ? '' : 's'}</small></div></div>
         <div class="amt">${money(s.total)}<br>
           ${s.due > 0 ? `<span class="badge pending">Due ${money(s.due)}</span>` : '<span class="badge paid">Clear</span>'}
         </div>
@@ -914,6 +1046,10 @@ function customersView() {
       : `<div class="list"><div class="empty">${term ? 'No customer found' : 'Customers appear here after you make a bill'}</div></div>`;
   };
   q.oninput = draw;
+  app.onclick = e => {
+    const chip = e.target.closest('[data-f]');
+    if (chip) { customerFilter = chip.dataset.f; customersView(); }
+  };
   draw();
 }
 
@@ -925,7 +1061,7 @@ function customerView(id, tab) {
   const digits = normPhone(c.phone);
 
   app.innerHTML = `
-    <div class="profile">${avatar(c.name)}<div><h1>${esc(c.name)}</h1><small>${esc(c.phone || 'No phone')}</small></div></div>
+    <div class="profile">${avatar(c.name)}<div><h1>${esc(c.name)}</h1><small>${isBiz(c) ? 'Business · ' : ''}${esc(c.phone || 'No phone')}${c.gstin ? ' · GSTIN ' + esc(c.gstin) : ''}${c.creditDays ? ' · ' + c.creditDays + ' days credit' : ''}</small></div></div>
     <div class="actions">
       ${digits ? `<a class="btn" href="tel:${esc(c.phone)}">Call</a>` : ''}
       ${digits && s.due > 0 ? '<button class="btn" data-act="remind">Remind</button>' : ''}
@@ -935,6 +1071,15 @@ function customerView(id, tab) {
     <form class="card" id="custForm" hidden>
       <div class="field"><label>Name</label><input name="name" required value="${esc(c.name)}"></div>
       <div class="field"><label>Phone</label><input name="phone" type="tel" value="${esc(c.phone)}"></div>
+      <div class="field"><label>Type</label><select name="ctype"><option value="retail" ${isBiz(c) ? '' : 'selected'}>Retail</option><option value="business" ${isBiz(c) ? 'selected' : ''}>Business (B2B)</option></select></div>
+      <div id="bizEdit" ${isBiz(c) ? '' : 'hidden'}>
+        <div class="field"><label>GSTIN</label><input name="gstin" autocapitalize="characters" value="${esc(c.gstin)}"></div>
+        <div class="field"><label>Address</label><input name="address" value="${esc(c.address)}"></div>
+        <div class="grid2">
+          <div class="field"><label>State code</label><input name="cstate" maxlength="2" value="${esc(c.state)}"></div>
+          <div class="field"><label>Credit days</label><input name="credit" type="number" min="0" value="${c.creditDays ?? ''}"></div>
+        </div>
+      </div>
       <button class="btn primary">Save</button>
       ${s.bills.length ? '' : '<button type="button" class="btn danger" data-act="del-customer">Delete customer</button>'}
     </form>
@@ -947,10 +1092,13 @@ function customerView(id, tab) {
     ${billList(bills, false)}`;
 
   const f = $('#custForm');
+  f.ctype.onchange = () => { $('#bizEdit').hidden = f.ctype.value !== 'business'; };
   f.onsubmit = e => {
     e.preventDefault();
     c.name = f.elements.name.value.trim() || c.name;
     c.phone = f.phone.value.trim();
+    c.type = f.ctype.value;
+    if (c.type === 'business') Object.assign(c, { gstin: f.gstin.value.trim().toUpperCase(), address: f.address.value.trim(), state: f.cstate.value.trim(), creditDays: parseInt(f.credit.value, 10) || 0 });
     save();
     toast('Customer updated');
     customerView(id, tab);
@@ -981,14 +1129,41 @@ function customerView(id, tab) {
 
 function moreView() {
   const s = db.settings;
+  const me = Store.session;
+  const account = `
+    <div class="card">
+      <div class="profile">${avatar(me.name)}<div><h2 style="margin:0">${esc(me.name)}</h2><small>${isAdmin() ? 'Owner (admin): sees everything' : 'Employee: sales only'}</small></div></div>
+      <button class="btn block" data-act="signout" style="margin-top:12px">Sign out</button>
+    </div>`;
+  if (!isAdmin()) {
+    app.innerHTML = `<h1>Account</h1>${account}<a class="btn block" href="#/stock">View stock</a>`;
+    app.onclick = e => { if (e.target.closest('[data-act=signout]')) signOutNow(); };
+    return;
+  }
   app.innerHTML = `
     <h1>Settings</h1>
+    ${account}
+    <div class="card" id="team">
+      <h2>Team logins</h2>
+      <p class="muted" style="margin-top:0">Employees can bill and see customers, but never purchases, expenses, salaries or profit.</p>
+      <div class="list cat-list" id="teamList"></div>
+      <form class="grid2" id="teamForm" style="margin-top:10px">
+        <input name="name" placeholder="Employee name" required>
+        <input name="email" type="email" placeholder="Login email" autocapitalize="off" required>
+        <input name="password" type="text" placeholder="Password (6+ characters)" minlength="6" autocapitalize="off" required>
+        <button class="btn primary">Add employee</button>
+      </form>
+    </div>
     <form class="card" id="shopForm">
       <h2>Shop details (shown on bills)</h2>
       <div class="field"><label>Shop name</label><input name="shopName" value="${esc(s.shopName)}"></div>
       <div class="field"><label>Phone</label><input name="phone" type="tel" value="${esc(s.phone)}"></div>
       <div class="field"><label>Address</label><input name="address" value="${esc(s.address)}"></div>
       <div class="field"><label>UPI ID (shows a scan-to-pay QR on pending bills)</label><input name="upi" placeholder="e.g. yourshop@okhdfcbank" autocapitalize="off" value="${esc(s.upiId)}"></div>
+      <div class="grid2">
+        <div class="field"><label>Shop GSTIN (for invoices)</label><input name="gstin" autocapitalize="characters" value="${esc(s.gstin)}"></div>
+        <div class="field"><label>State code (e.g. 27)</label><input name="state" inputmode="numeric" maxlength="2" value="${esc(s.state)}"></div>
+      </div>
       <button class="btn primary">Save</button>
     </form>
 
@@ -1006,7 +1181,7 @@ function moreView() {
 
     <div class="card">
       <h2>Sample data</h2>
-      ${db.customers.some(c => c.sample) ? `
+      ${Store.cloud && !db.customers.some(c => c.sample) ? '<p class="muted" style="margin:0">Sample data is only for local mode, so it cannot mix with your live shop.</p>' : db.customers.some(c => c.sample) ? `
         <p class="muted" style="margin-top:0">Sample customers are loaded. Remove them before you start real billing. Your own bills are kept.</p>
         <button class="btn danger block" data-act="remove-sample">Remove sample data</button>` : `
         <p class="muted" style="margin-top:0">Try the app with 100 made-up customers and a year of bills. You can remove them later with one tap.</p>
@@ -1020,7 +1195,7 @@ function moreView() {
         <button class="btn" data-act="export">Download backup</button>
         <label class="btn">Restore backup<input type="file" accept="application/json,.json" id="importFile" hidden></label>
       </div>
-      <button class="btn danger block" data-act="reset">Erase all data</button>
+      ${Store.cloud ? '' : '<button class="btn danger block" data-act="reset">Erase all data</button>'}
     </div>`;
 
   $('#shopForm').onsubmit = e => {
@@ -1030,9 +1205,25 @@ function moreView() {
     s.phone = f.phone.value.trim();
     s.address = f.address.value.trim();
     s.upiId = f.upi.value.trim();
+    s.gstin = f.gstin.value.trim().toUpperCase();
+    s.state = f.state.value.trim();
     save();
     renderShopName();
     toast('Saved');
+  };
+  const drawTeam = () => Store.listUsers().then(users => {
+    $('#teamList').innerHTML = users.map(u => `<div class="row">
+      <span><b>${esc(u.name)}</b> <small>${esc(u.email)} · ${u.role === 'admin' ? 'Owner' : u.active ? 'Employee' : 'Switched off'}</small></span>
+      ${u.role === 'admin' ? '' : `<button class="btn small" data-act="toggle-user" data-uid="${u.uid}" data-on="${u.active ? 1 : 0}">${u.active ? 'Switch off' : 'Switch on'}</button>`}
+    </div>`).join('');
+  });
+  drawTeam();
+  $('#teamForm').onsubmit = e => {
+    e.preventDefault();
+    const f = e.target;
+    Store.addEmployee({ name: f.name.value.trim(), email: f.email.value, password: f.password.value })
+      .then(() => { toast('Employee added'); f.reset(); drawTeam(); })
+      .catch(err => toast(err.message));
   };
   $('#catForm').onsubmit = e => {
     e.preventDefault();
@@ -1067,7 +1258,9 @@ function moreView() {
     const btn = e.target.closest('[data-act]');
     if (!btn) return;
     const act = btn.dataset.act;
-    if (act === 'del-cat') {
+    if (act === 'signout') signOutNow();
+    else if (act === 'toggle-user') Store.setActive(btn.dataset.uid, btn.dataset.on !== '1').then(drawTeam);
+    else if (act === 'del-cat') {
       if (db.categories.length <= 1) return toast('Keep at least one category');
       db.categories.splice(+btn.dataset.i, 1);
       save();
@@ -1079,6 +1272,7 @@ function moreView() {
     } else if (act === 'remove-sample' && confirm('Remove all sample customers and their bills?')) {
       db.customers = db.customers.filter(c => !c.sample);
       db.bills = db.bills.filter(b => !b.sample);
+      ['products', 'purchases', 'expenses', 'staff'].forEach(k => { db[k] = db[k].filter(x => !x.sample); });
       save();
       renderShopName();
       toast('Sample data removed');
@@ -1095,11 +1289,8 @@ function moreView() {
         setTimeout(() => URL.revokeObjectURL(a.href), 1000);
       });
     } else if (act === 'reset' && confirm('Erase ALL bills and customers? Download a backup first!') && confirm('Are you absolutely sure?')) {
-      localStorage.removeItem(KEY);
+      Store.resetData().then(() => location.reload());
       clearImages();
-      db = load();
-      renderShopName();
-      location.hash = '#/';
     }
   };
 }
@@ -1114,16 +1305,17 @@ function renderShopName() {
 }
 
 // ---------- router ----------
-function route() {
+function route(keepScroll = false) {
   const [path, qs] = location.hash.slice(1).split('?');
   const parts = (path || '/').split('/').filter(Boolean);
   const q = new URLSearchParams(qs || '');
   const tab = ['pending', 'paid', 'all'].includes(q.get('tab')) ? q.get('tab') : null;
   app.onclick = null;
   document.body.classList.remove('welcome-mode');
-  if (needsWelcome()) return welcomeView();
+  if (!Store.session) return authView();
+  if (!isAdmin() && parts[0] === 'money') { location.hash = '#/'; return; }
 
-  const nav = { undefined: 'home', new: 'new', edit: 'new', bills: 'bills', bill: 'bills', customers: 'customers', customer: 'customers', more: 'more' }[parts[0]];
+  const nav = { undefined: 'home', new: 'new', edit: 'new', bills: 'bills', bill: 'bills', customers: 'customers', customer: 'customers', money: 'money', more: 'more' }[parts[0]];
   $$('.nav a').forEach(a => a.classList.toggle('active', a.dataset.nav === nav));
 
   switch (parts[0]) {
@@ -1134,9 +1326,12 @@ function route() {
     case 'bill': billView(parts[1]); break;
     case 'customers': customersView(); break;
     case 'customer': customerView(parts[1], tab || 'all'); break;
+    case 'money': moneyRoute(parts.slice(1), q); break;
+    case 'stock': stockView(); break;
     case 'more': moreView(); break;
     default: notFound();
   }
+  if (keepScroll) return;
   window.scrollTo(0, 0);
   app.classList.remove('enter');
   void app.offsetWidth; // restart the entrance animation
@@ -1153,9 +1348,12 @@ document.addEventListener('click', e => {
   }
 });
 
-window.addEventListener('hashchange', route);
-renderShopName();
-route();
+window.addEventListener('hashchange', () => route());
+Store.init().then(info => {
+  authInfo = info;
+  if (Store.session) { db = Store.loadDb(); watchRemote(); document.body.classList.toggle('is-admin', isAdmin()); renderShopName(); route(); }
+  else authView(info);
+});
 
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('sw.js');
