@@ -86,3 +86,30 @@ test('staffMonth: balance = salary - paid salary - advances', () => {
   const r = C.staffMonth(staff, '2026-03', ex);
   assert.deepStrictEqual(r, { due: 1000, paid: 600, advances: 100, bonus: 50, balance: 300 });
 });
+
+test('loanStatus: balance, EMIs left and next due date', () => {
+  const loan = { id: 'l1', amount: 50000, totalPayable: 60000, emi: 5000, emiDay: 10, date: '2026-01-10' };
+  const ex = [{ loanId: 'l1', date: '2026-02-10', amount: 5000 }, { loanId: 'l1', date: '2026-03-10', amount: 5000 }, { category: 'Rent', date: '2026-03-01', amount: 99999 }];
+  const s = C.loanStatus(loan, ex, '2026-03-20');
+  assert.strictEqual(s.paid, 10000);
+  assert.strictEqual(s.left, 50000);
+  assert.strictEqual(s.monthsLeft, 10);
+  assert.strictEqual(s.nextDue, '2026-04-10');
+  assert.strictEqual(s.overdue, false);
+});
+test('loanStatus: unpaid EMI past its day is overdue; payable defaults to amount; cleared loan has no due date', () => {
+  const loan = { id: 'l2', amount: 20000, emi: 5000, emiDay: 5, date: '2026-01-05' };
+  const s = C.loanStatus(loan, [], '2026-03-20');
+  assert.strictEqual(s.nextDue, '2026-03-05');
+  assert.strictEqual(s.overdue, true);
+  assert.strictEqual(s.left, 20000);
+  const done = C.loanStatus(loan, [{ loanId: 'l2', date: '2026-02-01', amount: 20000 }], '2026-03-20');
+  assert.strictEqual(done.left, 0);
+  assert.strictEqual(done.nextDue, null);
+});
+test('loan repayments reduce profit through expenses', () => {
+  const d = { bills: [], purchases: [], products: [], expenses: [{ date: '2026-03-05', category: 'Loan repayment', amount: 5000, loanId: 'l1' }] };
+  const r = C.monthReport('2026-03', d);
+  assert.strictEqual(r.expensesByCat['Loan repayment'], 5000);
+  assert.strictEqual(r.net, -5000);
+});

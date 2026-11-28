@@ -88,6 +88,28 @@
     return { due, paid, advances, bonus, balance: r2(due - paid - advances) };
   }
 
-  const api = { unitCostAt, billCogs, monthReport, itemMargins, staffMonth, taxable, itemRevenue };
+  const shiftYm = (ym, n) => { const d = new Date(ym + '-01T00:00'); d.setMonth(d.getMonth() + n);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+
+  // A loan's balance is what you must repay minus the repayments recorded as expenses (loanId).
+  function loanStatus(loan, expenses, todayIso) {
+    const mine = (expenses || []).filter(e => e.loanId === loan.id);
+    const paid = r2(sum(mine, e => e.amount));
+    const payable = loan.totalPayable || loan.amount;
+    const left = Math.max(0, r2(payable - paid));
+    const emi = loan.emi || 0;
+    const ym = todayIso.slice(0, 7);
+    const paidThisMonth = r2(sum(mine.filter(e => e.date.startsWith(ym)), e => e.amount));
+    let nextDue = null, overdue = false;
+    if (left > 0 && emi > 0) {
+      const day = String(Math.min(loan.emiDay || 1, 28)).padStart(2, '0');
+      const doneThisMonth = paidThisMonth >= emi - 0.5 || loan.date.slice(0, 7) === ym;
+      nextDue = `${doneThisMonth ? shiftYm(ym, 1) : ym}-${day}`;
+      overdue = nextDue < todayIso;
+    }
+    return { paid, payable, left, emi, paidThisMonth, nextDue, overdue, monthsLeft: emi > 0 && left > 0 ? Math.ceil(left / emi) : null };
+  }
+
+  const api = { loanStatus, unitCostAt, billCogs, monthReport, itemMargins, staffMonth, taxable, itemRevenue };
   if (typeof module !== 'undefined') module.exports = api; else window.Calc = api;
 })();

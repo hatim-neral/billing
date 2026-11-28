@@ -450,7 +450,7 @@ async function signOutNow() {
 function loadSampleData() {
   const first = Math.max(db.settings.nextBillNo, ...db.bills.map(b => (b.no || 0) + 1));
   const s = makeSampleData(first);
-  for (const k of ['customers', 'bills', 'products', 'purchases', 'expenses', 'staff']) db[k].push(...s[k]);
+  for (const k of ['customers', 'bills', 'products', 'purchases', 'expenses', 'staff', 'loans']) db[k].push(...s[k]);
   db.settings.nextBillNo = first + s.bills.length;
   save();
   renderShopName();
@@ -1272,7 +1272,7 @@ function moreView() {
     } else if (act === 'remove-sample' && confirm('Remove all sample customers and their bills?')) {
       db.customers = db.customers.filter(c => !c.sample);
       db.bills = db.bills.filter(b => !b.sample);
-      ['products', 'purchases', 'expenses', 'staff'].forEach(k => { db[k] = db[k].filter(x => !x.sample); });
+      ['products', 'purchases', 'expenses', 'staff', 'loans'].forEach(k => { db[k] = db[k].filter(x => !x.sample); });
       save();
       renderShopName();
       toast('Sample data removed');

@@ -57,6 +57,7 @@ service cloud.firestore {
     match /purchases/{id} { allow read, write: if isAdmin(); }
     match /expenses/{id}  { allow read, write: if isAdmin(); }
     match /staff/{id}     { allow read, write: if isAdmin(); }
+    match /loans/{id}     { allow read, write: if isAdmin(); }
 
     // ---- photos (stored in Firestore on the free plan); receipts are admin-only
     match /photos/{id} {

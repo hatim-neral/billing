@@ -35,6 +35,7 @@ test('employee view has no purchases, expenses, staff or expense categories', as
   assert.strictEqual(d.expenses.length, 0);
   assert.strictEqual(d.staff.length, 0);
   assert.strictEqual(d.expenseCategories.length, 0);
+  assert.strictEqual(d.loans.length, 0);
   assert.ok(d.bills.length > 100 && d.products.length === 18);
   // and no cost price anywhere on a bill or product
   const leaked = JSON.stringify(d).match(/unitCost|costPrice|"cost"/);
@@ -45,7 +46,7 @@ test('admin view has everything', async () => {
   const ctx = await demoShop();
   await run(ctx, `Store.signIn('owner@demo.com', 'demo123')`);
   const d = JSON.parse(run(ctx, 'JSON.stringify(Store.loadDb())'));
-  assert.ok(d.purchases.length > 0 && d.expenses.length > 0 && d.staff.length === 3);
+  assert.ok(d.purchases.length > 0 && d.expenses.length > 0 && d.staff.length === 3 && d.loans.length === 2);
 });
 
 test('employee sync cannot change expenses or product prices, only stock quantity', async () => {

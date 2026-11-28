@@ -38,6 +38,7 @@ Made for shops that sell watches, sunglasses, frames, clothing and similar goods
 - **Stock and margin.** Buy stock under Money → Purchases; stock goes down as you sell. Cost is tracked per item, so you see profit per item.
 - **Expenses.** Rent, electricity, business trips, repairs, marketing, anything. Add your own categories and receipt photos.
 - **Staff and salary.** Monthly salary per person, pay salary / advance / bonus, see what is still due. It all lands in expenses.
+- **Loans.** Record each loan, pay EMIs with one tap, and see what is left, EMIs remaining, what is due this month and your fixed monthly costs. Repayments count as expenses, so they reduce profit in the report.
 - **Monthly report.** Sales − cost of goods sold − expenses (including salaries) = profit or loss, with last month's comparison, a 6-month trend, where the money went, best items, and what customers and suppliers owe.
 
 ## Try it

@@ -182,5 +182,13 @@ function makeSampleData(startBillNo = 1) {
   addExp(`${monthKey(0)}-03`, 'Marketing', 4000, 'Diwali offer posters');
 
   expenses.sort((a, b) => a.date.localeCompare(b.date));
-  return { customers, bills, products, purchases, expenses, staff };
+  // ---- loans: repayments are recorded as expenses (category Loan repayment) linked by loanId
+  const loans = [
+    { id: nid('l'), lender: 'HDFC Bank', amount: 500000, totalPayable: 597860, emi: 16607, emiDay: 5, date: `${monthKey(8)}-05`, note: 'Business expansion loan, 36 months', sample: true },
+    { id: nid('l'), lender: 'Brother (personal)', amount: 50000, totalPayable: 50000, emi: 5000, emiDay: 10, date: `${monthKey(4)}-10`, note: 'Family loan, paying back 5,000 a month', sample: true },
+  ];
+  for (let back = 7; back >= 0; back--) addExp(`${monthKey(back)}-05`, 'Loan repayment', 16607, 'HDFC Bank EMI', { loanId: loans[0].id, paidTo: 'HDFC Bank', mode: 'Other' });
+  for (let back = 3; back >= 0; back--) addExp(`${monthKey(back)}-10`, 'Loan repayment', 5000, 'Brother, loan repayment', { loanId: loans[1].id, paidTo: 'Brother', mode: 'UPI' });
+  expenses.sort((a, b) => a.date.localeCompare(b.date));
+  return { customers, bills, products, purchases, expenses, staff, loans };
 }

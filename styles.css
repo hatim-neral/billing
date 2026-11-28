@@ -408,3 +408,8 @@ a.chip { display: inline-block; }
 .row .neg { font-weight: 700; }
 .more-cats { margin-top: 12px; font-size: 13px; }
 .staff-row small { display: block; }
+
+.loan { margin-bottom: 12px; }
+.loan-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0; }
+.loan-grid small { display: block; font-size: 11px; }
+.loan-grid b { font-size: 14px; font-variant-numeric: tabular-nums; }

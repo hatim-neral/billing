@@ -11,14 +11,14 @@
 //   Store.signIn / signOut / setupShop / addEmployee / setActive / listUsers / resetData
 
 const SALES_COLS = ['customers', 'bills', 'products'];     // employees can read these
-const ADMIN_COLS = ['purchases', 'expenses', 'staff'];     // admin only: never sent to employees
+const ADMIN_COLS = ['purchases', 'expenses', 'staff', 'loans'];     // admin only: never sent to employees
 const DEFAULT_CATEGORIES = ['Watches', 'Sunglasses', 'Frames', 'T-Shirts', 'Shirts', 'Tracks', 'Jeans'];
 const DEFAULT_EXPENSE_CATEGORIES = ['Rent', 'Electricity', 'Salaries', 'Business trips', 'Transport', 'Repairs',
-  'Marketing', 'Internet & phone', 'Tax', 'Other'];
+  'Marketing', 'Internet & phone', 'Tax', 'Loan repayment', 'Other'];
 
 function emptyDb() {
   return {
-    customers: [], bills: [], products: [], purchases: [], expenses: [], staff: [],
+    customers: [], bills: [], products: [], purchases: [], expenses: [], staff: [], loans: [],
     categories: [...DEFAULT_CATEGORIES],
     expenseCategories: [...DEFAULT_EXPENSE_CATEGORIES],
     settings: { shopName: 'My Shop', phone: '', address: '', gstin: '', nextBillNo: 1 },

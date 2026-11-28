@@ -15,7 +15,7 @@ let reportUntracked = 'exclude';
 const goTo = hash => { if (location.hash === hash) route(); else location.hash = hash; };
 
 function moneyNav(current) {
-  const items = [['', 'Report'], ['expenses', 'Expenses'], ['purchases', 'Purchases'], ['stock', 'Stock'], ['staff', 'Staff']];
+  const items = [['', 'Report'], ['expenses', 'Expenses'], ['purchases', 'Purchases'], ['stock', 'Stock'], ['staff', 'Staff'], ['loans', 'Loans']];
   return `<div class="chips">${items.map(([k, l]) =>
     `<a class="chip ${k === current ? 'active' : ''}" href="#/money${k ? '/' + k : ''}">${l}</a>`).join('')}</div>`;
 }
@@ -38,6 +38,7 @@ function moneyRoute(parts, q) {
     case 'purchases': return purchasesView();
     case 'stock': return stockView();
     case 'staff': return staffView(ym);
+    case 'loans': return loansView();
     default: return notFound();
   }
 }
@@ -120,6 +121,7 @@ function reportView(ym, cdb) {
         <a class="row" href="#/bills?tab=pending"><span>Customers owe you</span><b>${money(customerDue)}</b></a>
         ${overdue ? `<a class="row" href="#/bills?tab=pending"><span>of which overdue (B2B credit)</span><b class="neg">${money(overdue)}</b></a>` : ''}
         <a class="row" href="#/money/purchases"><span>You owe suppliers</span><b>${money(supplierDue)}</b></a>
+        ${db.loans.length ? `<a class="row" href="#/money/loans"><span>You owe lenders (loans)</span><b>${money(sum(db.loans, l => Calc.loanStatus(l, db.expenses, today()).left))}</b></a>` : ''}
         <a class="row" href="#/money/stock"><span>Stock on hand, at cost</span><b>${money(stockValue())}</b></a>
       </div></div>`;
 
@@ -140,6 +142,7 @@ function expensesView(ym, editId) {
   const ed = editId && db.expenses.find(e => e.id === editId);
   const list = db.expenses.filter(e => e.date.startsWith(ym)).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt - a.createdAt);
   const total = sum(list, e => e.amount);
+  if (!db.expenseCategories.includes('Loan repayment')) db.expenseCategories.push('Loan repayment');
   const cats = db.expenseCategories;
   app.innerHTML = `
     <h1>Expenses</h1>
@@ -462,5 +465,133 @@ function staffView(ym) {
     f.amount.value = Math.max(0, Calc.staffMonth(s, ym, exp).balance) || '';
     $('#payTitle').textContent = `Pay ${s.name}`;
     f.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  };
+}
+
+// ---------- loans ----------
+// Repayments are saved as expenses (category "Loan repayment", linked by loanId), so they reduce profit in the monthly report.
+function loansView() {
+  const t = today();
+  const rows = db.loans.map(l => ({ l, st: Calc.loanStatus(l, db.expenses, t) }));
+  const active = rows.filter(x => x.st.left > 0);
+  const totalLeft = sum(rows, x => x.st.left);
+  const dueNow = sum(active.filter(x => x.st.emi && x.st.paidThisMonth < x.st.emi - 0.5 && x.l.date.slice(0, 7) !== thisMonth()), x => x.st.emi - x.st.paidThisMonth);
+  const emis = sum(active, x => x.st.emi);
+  const lastRent = db.expenses.filter(e => e.category === 'Rent').sort((a, b) => b.date.localeCompare(a.date))[0]?.amount || 0;
+  const salaries = sum(db.staff.filter(s => s.active !== false), s => s.monthlySalary);
+  const commit = emis + lastRent + salaries;
+  const next3 = [0, 1, 2].map(i => ({ ym: shiftMonth(thisMonth(), i), amt: sum(active, x => x.st.left >= x.st.emi * i ? Math.min(x.st.emi, Math.max(0, x.st.left - x.st.emi * i)) : 0) }));
+
+  app.innerHTML = `
+    <h1>Loans</h1>
+    ${moneyNav('loans')}
+    <div class="stats">
+      <div class="stat big ${totalLeft ? 'pending' : 'paid'}"><small>Total you still owe</small><b>${money(totalLeft)}</b></div>
+      <div class="stat"><small>EMIs per month</small><b>${money(emis)}</b></div>
+      <div class="stat ${dueNow ? 'loss' : 'paid'}"><small>Due this month</small><b>${money(dueNow)}</b></div>
+    </div>
+
+    ${active.length ? `<div class="card"><h2>What is needed</h2>
+      <div class="list flush">
+        ${next3.map(n => `<div class="row"><span>EMIs in ${monthLabel(n.ym)}</span><b>${money(n.amt)}</b></div>`).join('')}
+        <div class="row"><span>Fixed costs every month</span><b>${money(commit)}</b></div>
+        <div class="row"><small>EMIs ${money(emis)} + rent ${money(lastRent)} + salaries ${money(salaries)}</small><span></span></div>
+      </div>
+      <p class="muted" style="margin:8px 0 0">Your sales must cover ${money(commit)} a month, before any stock, light bill or other costs.</p></div>` : ''}
+
+    <div class="list-gap">${rows.length ? rows.map(({ l, st }) => `<div class="card loan">
+      <div class="card-head"><h2 style="margin:0">${esc(l.lender)}</h2>
+        ${st.left <= 0 ? '<span class="badge paid">Cleared</span>' : st.overdue ? '<span class="badge overdue">EMI overdue</span>' : '<span class="badge pending">Running</span>'}</div>
+      <div class="bar" style="margin-top:10px"><div class="bar-label"><span>Repaid ${money(st.paid)} of ${money(st.payable)}</span><b>${Math.round(st.paid / st.payable * 100)}%</b></div>
+        <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, st.paid / st.payable * 100)}%"></div></div></div>
+      <div class="loan-grid">
+        <div><small>Left to pay</small><b>${money(st.left)}</b></div>
+        <div><small>EMI</small><b>${st.emi ? money(st.emi) : '-'}</b></div>
+        <div><small>EMIs left</small><b>${st.monthsLeft ?? '-'}</b></div>
+        <div><small>Next due</small><b>${st.nextDue ? fmtDate(st.nextDue) : '-'}</b></div>
+      </div>
+      <small class="muted">Taken ${fmtDate(l.date)}: ${money(l.amount)}${l.totalPayable && l.totalPayable !== l.amount ? `, ${money(l.totalPayable)} to repay in total` : ''}${l.note ? ' · ' + esc(l.note) : ''}</small>
+      <div class="actions" style="margin:10px 0 0">
+        ${st.left > 0 ? `<button class="btn primary" data-act="pay" data-id="${l.id}">Pay EMI</button>` : ''}
+        <button class="btn" data-act="history" data-id="${l.id}">History</button>
+        ${st.paid === 0 ? `<button class="btn danger" data-act="del" data-id="${l.id}">Delete</button>` : ''}
+      </div>
+      <div class="list flush" id="hist-${l.id}" hidden>${db.expenses.filter(e => e.loanId === l.id).sort((a, b) => b.date.localeCompare(a.date)).map(e =>
+        `<a class="row" href="#/money/expenses?m=${e.date.slice(0, 7)}&edit=${e.id}"><span>${fmtDate(e.date)} · ${esc(e.mode || '')}</span><b>${money(e.amount)}</b></a>`).join('') || '<div class="empty">No payments yet</div>'}</div>
+    </div>`).join('') : '<div class="list"><div class="empty">No loans recorded</div></div>'}</div>
+
+    <form class="card" id="payForm" hidden>
+      <h2 id="payTitle">Pay EMI</h2>
+      <input type="hidden" name="loanId">
+      <div class="grid2">
+        <div class="field"><label>Amount (₹)</label><input name="amount" type="number" min="0" step="any" required></div>
+        <div class="field"><label>Date</label><input name="date" type="date" value="${t}" required></div>
+      </div>
+      <div class="field"><label>Mode</label><select name="mode">${MODES.map(m => `<option>${m}</option>`).join('')}</select></div>
+      <p class="muted" style="margin-top:0">This is added to Expenses as "Loan repayment" and counts against profit in the monthly report.</p>
+      <button class="btn primary block">Record payment</button>
+    </form>
+
+    <form class="card" id="loanForm" autocomplete="off">
+      <h2>Add a loan</h2>
+      <div class="field"><label>Lender</label><input name="lender" required placeholder="e.g. HDFC Bank, relative"></div>
+      <div class="grid2">
+        <div class="field"><label>Amount you took (₹)</label><input name="amount" type="number" min="0" step="any" required></div>
+        <div class="field"><label>Total to repay (₹)</label><input name="payable" type="number" min="0" step="any" placeholder="amount + interest"></div>
+        <div class="field"><label>EMI per month (₹)</label><input name="emi" type="number" min="0" step="any"></div>
+        <div class="field"><label>EMI day of month</label><input name="day" type="number" min="1" max="28" placeholder="e.g. 5"></div>
+      </div>
+      <div class="field"><label>Date taken</label><input name="date" type="date" value="${t}" required></div>
+      <div class="field"><label>Note</label><input name="note"></div>
+      <p class="muted" style="margin-top:0">If you leave "Total to repay" empty, the amount you took is used. Enter the full figure, interest included, if you know it.</p>
+      <button class="btn primary block">Add loan</button>
+    </form>`;
+
+  $('#loanForm').onsubmit = e => {
+    e.preventDefault();
+    const f = e.target;
+    const amount = parseFloat(f.amount.value) || 0;
+    if (!(amount > 0)) return toast('Enter the loan amount');
+    const payable = parseFloat(f.payable.value) || amount;
+    if (payable < amount) return toast('Total to repay cannot be less than the amount taken');
+    db.loans.push({ id: uid(), lender: f.lender.value.trim(), amount, totalPayable: payable, emi: parseFloat(f.emi.value) || 0,
+      emiDay: parseInt(f.day.value, 10) || 1, date: f.date.value, note: f.note.value.trim(), createdAt: Date.now() });
+    save();
+    toast('Loan added');
+    loansView();
+  };
+  $('#payForm').onsubmit = e => {
+    e.preventDefault();
+    const f = e.target;
+    const l = db.loans.find(x => x.id === f.loanId.value);
+    const amount = parseFloat(f.amount.value);
+    if (!(amount > 0)) return toast('Enter the amount');
+    if (!db.expenseCategories.includes('Loan repayment')) db.expenseCategories.push('Loan repayment');
+    db.expenses.push({ id: uid(), date: f.date.value, category: 'Loan repayment', amount, loanId: l.id, paidTo: l.lender, mode: f.mode.value,
+      note: `${l.lender}, EMI`, createdAt: Date.now() });
+    save();
+    toast('Payment recorded');
+    loansView();
+  };
+  app.onclick = e => {
+    const btn = e.target.closest('[data-act]');
+    if (!btn) return;
+    const act = btn.dataset.act;
+    const l = db.loans.find(x => x.id === btn.dataset.id);
+    if (act === 'pay') {
+      const f = $('#payForm');
+      f.hidden = false;
+      f.loanId.value = l.id;
+      f.amount.value = Math.min(l.emi || 0, Calc.loanStatus(l, db.expenses, t).left) || '';
+      $('#payTitle').textContent = `Pay ${l.lender}`;
+      f.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else if (act === 'history') {
+      const h = $('#hist-' + l.id);
+      h.hidden = !h.hidden;
+    } else if (act === 'del' && confirm('Delete this loan?')) {
+      db.loans = db.loans.filter(x => x.id !== l.id);
+      save();
+      loansView();
+    }
   };
 }
